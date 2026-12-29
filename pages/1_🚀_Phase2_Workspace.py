@@ -1,4 +1,5 @@
 import json
+import pandas as pd
 import streamlit as st
 from openai import OpenAI
 from supabase import create_client
@@ -13,7 +14,7 @@ if not check_password():
 client = OpenAI(api_key=st.secrets["OPENAI_API_KEY"])
 
 
-# ── Supabase Data Loader (Cached) ──────────────────────────────
+# ── Supabase Data Loaders (Cached) ─────────────────────────────
 @st.cache_resource
 def get_supabase():
     return create_client(st.secrets["SUPABASE_URL"], st.secrets["SUPABASE_KEY"])
@@ -23,6 +24,16 @@ def get_supabase():
 def load_ae_profiles() -> list[dict]:
     resp = get_supabase().table("AE_Mock_Dataset").select("*").execute()
     return resp.data or []
+
+
+@st.cache_data(ttl=300)
+def load_ae_engagements() -> list[dict]:
+    """Load AE_Engagement flexibly; fail gracefully if inaccessible."""
+    try:
+        resp = get_supabase().table("AE_Engagement").select("*").execute()
+        return resp.data or []
+    except Exception:
+        return []
 
 
 def get_sub_sector(row: dict) -> str:
@@ -35,6 +46,38 @@ def get_sub_sector(row: dict) -> str:
 def is_wsq_certified(row: dict) -> bool:
     val = str(row.get("ACTA/ACLP Certified") or "").strip().upper()
     return val in ("ACTA", "ACLP")
+
+
+def safe_float(val, default=0.0) -> float:
+    try:
+        return float(val)
+    except (TypeError, ValueError):
+        return default
+
+
+def safe_int(val, default=0) -> int:
+    try:
+        return int(float(val))
+    except (TypeError, ValueError):
+        return default
+
+
+def get_engagements_for_ae(ae_name: str, engagements: list[dict]) -> list[dict]:
+    """Match engagement rows to an AE by Full Name (flexible column lookup)."""
+    target = ae_name.strip().lower()
+    if not target or not engagements:
+        return []
+    matched = []
+    for row in engagements:
+        for k, v in row.items():
+            if v is None:
+                continue
+            kl = k.lower()
+            if any(tok in kl for tok in ("full name", "ae name", "trainer", "educator", "preferred name", "name")):
+                if str(v).strip().lower() == target:
+                    matched.append(row)
+                    break
+    return matched
 
 
 def build_compact_catalog(profiles: list[dict]) -> list[dict]:
@@ -109,6 +152,212 @@ def match_aes_with_llm(active_tags: list[str], profiles: list[dict]) -> list[dic
     return results
 
 
+# ── Progressive Drill-Down Modal ("Click to find out more") ────
+@st.dialog("AE Full Evidence Drawer", width="large")
+def show_ae_detail_dialog(match_item: dict, total_tags: int, engagements: list[dict]):
+    p = match_item["profile"]
+    name = p.get("Full Name", "Unknown AE")
+
+    st.markdown(f"### {name}")
+    st.caption(f"{p.get('Designation', '')} · {p.get('Organisation', '')}")
+
+    tab_ev, tab_hist, tab_raw = st.tabs([
+        "1. Evidence & Gaps",
+        "2. Course History",
+        "3. Full Record (Non-PII)",
+    ])
+
+    with tab_ev:
+        c1, c2, c3 = st.columns(3)
+        c1.metric("Requirement Fit", f"{match_item['fit_score']} / {total_tags}")
+        c2.metric("FY25 Effectiveness", f"{p.get('Ave AE effectiveness in FY25', '-')} / 5.0")
+        c3.metric("FY25 Course Runs", f"{p.get('No of runs in FY25', '-')}")
+
+        st.divider()
+        tier_badge = "🟢 Documented (High Alignment)" if match_item["tier"] == "High Alignment" else "🟡 Related Evidence"
+        st.markdown(f"**Alignment Tier:** {tier_badge}")
+        st.markdown(f"**Match Rationale:** {match_item['reason'] or 'Not documented in available records'}")
+
+        gap_text = match_item.get("gap", "Not documented")
+        if gap_text and gap_text.lower() not in ("none", "none documented"):
+            st.markdown(f"**Information Gaps:** ⚪ {gap_text}")
+        else:
+            st.markdown("**Information Gaps:** 🟢 No major unmet gaps flagged")
+
+        st.markdown("**Documented Domain Expertise:**")
+        st.info(p.get("Domain Expertise") or "Not documented in available records")
+
+        st.markdown("**Rates Remarks:**")
+        st.caption(p.get("Rates Remarks") or "Not documented in available records")
+
+    with tab_hist:
+        ae_courses = get_engagements_for_ae(name, engagements)
+        if ae_courses:
+            st.caption(f"Showing **{len(ae_courses)}** engagement record(s) matched from `AE_Engagement`.")
+            df_eng = pd.DataFrame(ae_courses)
+            st.dataframe(df_eng, use_container_width=True, hide_index=True)
+        else:
+            st.info(
+                "No course-level rows matched by name in `AE_Engagement` "
+                "(showing summary FY25 runs from `AE_Mock_Dataset`: "
+                f"**{p.get('No of runs in FY25', 'Not documented')}** runs, "
+                f"avg effectiveness **{p.get('Ave AE effectiveness in FY25', 'Not documented')}/5**)."
+            )
+
+    with tab_raw:
+        # Exclude PII fields from the audit view
+        pii_keys = {"contact number", "email", "address", "race", "gender", "preferred name"}
+        clean_record = {
+            k: ("Not documented" if v is None or str(v).strip() == "" else str(v))
+            for k, v in p.items()
+            if k.lower() not in pii_keys
+        }
+        df_raw = pd.DataFrame(
+            [{"Field": k, "Recorded Value": v} for k, v in clean_record.items()]
+        )
+        st.dataframe(df_raw, use_container_width=True, hide_index=True)
+
+    st.caption("Decision support only — no candidate is ranked 'best'. Final engagement discretion remains with the officer.")
+
+
+# ── Criteria Definitions (Customizable Matrix) ─────────────────
+ALL_CRITERIA = [
+    "Alignment & Fit",
+    "WSQ Standing (ACTA/ACLP)",
+    "FY25 Eval Rating",
+    "FY25 Course Runs",
+    "Sector & Training Exp.",
+    "Highest Qualification",
+    "DACE / DDDLP Certified",
+    "Courseware Developer",
+    "AE Rates (L1–L6)",
+    "TAEPP Registration",
+    "Match Rationale & Gap",
+]
+
+DEFAULT_CRITERIA = [
+    "Alignment & Fit",
+    "WSQ Standing (ACTA/ACLP)",
+    "FY25 Eval Rating",
+    "FY25 Course Runs",
+    "Sector & Training Exp.",
+    "Highest Qualification",
+]
+
+
+def render_criterion_cell(criterion: str, m: dict, total_tags: int):
+    """Render one concise visual cell inside a comparison card."""
+    p = m["profile"]
+
+    if criterion == "Alignment & Fit":
+        badge = "🟢 High Alignment" if m["tier"] == "High Alignment" else "🟡 Related"
+        st.markdown(f"**Alignment & Fit:** {badge}")
+        st.progress(m["fit_score"] / total_tags, text=f"{m['fit_score']} / {total_tags} tags matched")
+
+    elif criterion == "WSQ Standing (ACTA/ACLP)":
+        wsq_val = str(p.get("ACTA/ACLP Certified") or "").strip().upper()
+        if wsq_val in ("ACTA", "ACLP"):
+            st.markdown(f"**WSQ Standing:** 🟢 {wsq_val} (Verified)")
+        else:
+            st.markdown("**WSQ Standing:** ⚪ Not documented")
+
+    elif criterion == "FY25 Eval Rating":
+        eff = safe_float(p.get("Ave AE effectiveness in FY25"), 0.0)
+        st.markdown(f"**FY25 Eval Rating:** ★ {eff:.1f} / 5.0")
+        st.progress(min(eff / 5.0, 1.0))
+
+    elif criterion == "FY25 Course Runs":
+        runs = safe_int(p.get("No of runs in FY25"), 0)
+        st.markdown(f"**FY25 Course Runs:** **{runs}** runs")
+
+    elif criterion == "Sector & Training Exp.":
+        sec_yrs = safe_int(p.get("Years in Social Service Sector/Relevant Sector"), 0)
+        trn_yrs = safe_int(p.get("Training Experience"), 0)
+        st.markdown(f"**Experience:** {sec_yrs} yrs sector · {trn_yrs} yrs training")
+
+    elif criterion == "Highest Qualification":
+        hq = str(p.get("Highest Academic Qualifications") or "").strip()
+        if hq:
+            st.markdown(f"**Qualification:** 🟢 {hq}")
+        else:
+            st.markdown("**Qualification:** ⚪ Not documented")
+
+    elif criterion == "DACE / DDDLP Certified":
+        val = str(p.get("DACE/DDDLP Certified") or "").strip().lower()
+        badge = "🟢 Yes" if val == "yes" else ("⚪ No" if val == "no" else "⚪ Not documented")
+        st.markdown(f"**DACE / DDDLP:** {badge}")
+
+    elif criterion == "Courseware Developer":
+        val = str(p.get("Developer (courseware / e-learning)") or "").strip().lower()
+        badge = "🟢 Yes" if val == "yes" else ("⚪ No" if val == "no" else "⚪ Not documented")
+        st.markdown(f"**Courseware Dev:** {badge}")
+
+    elif criterion == "AE Rates (L1–L6)":
+        r_b = p.get("AE Rates (Basic L1/L2)", "-")
+        r_i = p.get("AE Rates (Intermediate L3/L4)", "-")
+        r_a = p.get("AE Rates (Advanced L5/L6)", "-")
+        st.markdown(f"**AE Rates ($/hr):** L1/2 `${r_b}` · L3/4 `${r_i}` · L5/6 `${r_a}`")
+
+    elif criterion == "TAEPP Registration":
+        reg = str(p.get("TAEPP AE Registration no") or "").strip()
+        end_dt = str(p.get("TAEPP Membership end date") or "").strip()
+        if reg and reg.lower() != "not registered":
+            st.markdown(f"**TAEPP:** 🟢 {reg} (til {end_dt or 'N/A'})")
+        else:
+            st.markdown("**TAEPP:** ⚪ Not registered")
+
+    elif criterion == "Match Rationale & Gap":
+        st.markdown(f"**Rationale:** _{m['reason'] or 'Not documented'}_")
+        gap = m.get("gap", "Not documented")
+        if gap and gap.lower() not in ("none", "none documented"):
+            st.markdown(f"**Gap:** ⚪ {gap}")
+        else:
+            st.markdown("**Gap:** 🟢 None flagged")
+
+
+def build_export_df(selected_matches: list[dict], criteria: list[str], total_tags: int) -> pd.DataFrame:
+    rows = []
+    for m in selected_matches:
+        p = m["profile"]
+        row = {
+            "Full Name": p.get("Full Name", ""),
+            "Designation": p.get("Designation", ""),
+            "Organisation": p.get("Organisation", ""),
+        }
+        for c in criteria:
+            if c == "Alignment & Fit":
+                row[c] = f"{m['tier']} ({m['fit_score']}/{total_tags})"
+            elif c == "WSQ Standing (ACTA/ACLP)":
+                row[c] = p.get("ACTA/ACLP Certified") or "Not documented"
+            elif c == "FY25 Eval Rating":
+                row[c] = p.get("Ave AE effectiveness in FY25", "")
+            elif c == "FY25 Course Runs":
+                row[c] = p.get("No of runs in FY25", "")
+            elif c == "Sector & Training Exp.":
+                row[c] = (
+                    f"{p.get('Years in Social Service Sector/Relevant Sector', '-')} yrs sector / "
+                    f"{p.get('Training Experience', '-')} yrs training"
+                )
+            elif c == "Highest Qualification":
+                row[c] = p.get("Highest Academic Qualifications") or "Not documented"
+            elif c == "DACE / DDDLP Certified":
+                row[c] = p.get("DACE/DDDLP Certified") or "Not documented"
+            elif c == "Courseware Developer":
+                row[c] = p.get("Developer (courseware / e-learning)") or "Not documented"
+            elif c == "AE Rates (L1–L6)":
+                row[c] = (
+                    f"L1/2 ${p.get('AE Rates (Basic L1/L2)', '-')}, "
+                    f"L3/4 ${p.get('AE Rates (Intermediate L3/L4)', '-')}, "
+                    f"L5/6 ${p.get('AE Rates (Advanced L5/L6)', '-')}"
+                )
+            elif c == "TAEPP Registration":
+                row[c] = f"{p.get('TAEPP AE Registration no', '-')} (til {p.get('TAEPP Membership end date', '-')})"
+            elif c == "Match Rationale & Gap":
+                row[c] = f"{m['reason']} | Gap: {m['gap']}"
+        rows.append(row)
+    return pd.DataFrame(rows)
+
+
 # ── Session State Defaults ─────────────────────────────────────
 st.session_state.setdefault("req_tags", [])
 st.session_state.setdefault("active_tags", [])
@@ -116,6 +365,7 @@ st.session_state.setdefault("raw_brief", "")
 st.session_state.setdefault("match_results", None)   # None = not searched yet
 st.session_state.setdefault("shortlist_names", [])
 st.session_state.setdefault("view_mode", "input")    # input | shortlist | compare
+st.session_state.setdefault("compare_criteria", DEFAULT_CRITERIA.copy())
 
 st.title("AE Discovery & Comparison Workspace")
 st.caption("Phase 2 Prototype · Synthetic / Non-PII Data Only — do **not** upload real CIS files.")
@@ -128,10 +378,14 @@ if st.session_state["view_mode"] != "input":
             for k in ["req_tags", "active_tags", "raw_brief", "match_results", "shortlist_names"]:
                 st.session_state[k] = None if k == "match_results" else ([] if k != "raw_brief" else "")
             st.session_state["view_mode"] = "input"
+            st.session_state["compare_criteria"] = DEFAULT_CRITERIA.copy()
             st.rerun()
 
 # ── Frame 1: Dual Input & Editable Tags ────────────────────────
-with st.expander("1. Training Requirements (CIS Upload or Manual Entry)", expanded=(st.session_state["view_mode"] == "input")):
+with st.expander(
+    "1. Training Requirements (CIS Upload or Manual Entry)",
+    expanded=(st.session_state["view_mode"] == "input"),
+):
     input_mode = st.radio(
         "How would you like to define training requirements?",
         ["Upload CIS (.pdf / .docx)", "Enter Requirements Manually"],
@@ -260,6 +514,8 @@ if matches is not None:
             st.progress(m["fit_score"] / total_tags, text=f"Requirement Fit: {m['fit_score']} / {total_tags}")
             st.write(f"**Match note:** {m['reason']}")
             st.write(f"**Gap:** {m['gap']}")
+            if st.button("🔎 Click to find out more", key="btn_single_detail"):
+                show_ae_detail_dialog(m, total_tags, load_ae_engagements())
 
     # ── Frame 3: Shortlist Grid (4+ Matches) ───────────────────
     elif st.session_state["view_mode"] == "shortlist":
@@ -298,7 +554,7 @@ if matches is not None:
                 badges = " · ".join(b for b in [m["tier"], wsq_badge, dace_val, dev_val] if b)
 
                 with col:
-                    with st.container(border=True):
+                    with st.container(border=True, height=235):
                         is_checked = st.checkbox(
                             f"**{name}**",
                             value=(name in current_selected),
@@ -322,7 +578,6 @@ if matches is not None:
 
         st.session_state["shortlist_names"] = sorted(current_selected)
 
-        # Sticky-style action bar
         st.divider()
         bar_l, bar_r = st.columns([3, 1])
         sel_list = st.session_state["shortlist_names"]
@@ -341,15 +596,89 @@ if matches is not None:
                 st.session_state["view_mode"] = "compare"
                 st.rerun()
 
-    # ── Day 3 Preview Hand-off (Compare Mode) ──────────────────
+    # ── Frame 4 & 5: User-Selected Criteria Matrix + Charts + Modal ──
     elif st.session_state["view_mode"] == "compare":
         sel_names = st.session_state["shortlist_names"]
+        selected_matches = [
+            m for m in matches if m["profile"].get("Full Name") in sel_names
+        ]
+
         if len(matches) >= 4:
             if st.button("← Back to Shortlist"):
                 st.session_state["view_mode"] = "shortlist"
                 st.rerun()
 
-        st.subheader(f"3. Compare View ({len(sel_names)} AEs Selected)")
-        st.success(
-            f"Day 2 routing complete! Ready for Day 3 side-by-side matrix, charts & 'Click to find out more' drawer for: **{', '.join(sel_names)}**"
+        st.subheader(f"3. Side-by-Side Comparison ({len(selected_matches)} AEs Selected)")
+
+        chosen_criteria = st.multiselect(
+            "Choose comparison criteria (updates instantly — no re-search required):",
+            options=ALL_CRITERIA,
+            default=st.session_state["compare_criteria"],
         )
+        st.session_state["compare_criteria"] = chosen_criteria
+
+        if not chosen_criteria:
+            st.info("Select at least one criterion above to display the comparison.")
+        else:
+            # Side-by-side candidate cards
+            engagements_cache = load_ae_engagements()
+            comp_cols = st.columns(len(selected_matches))
+            for col, m in zip(comp_cols, selected_matches):
+                p = m["profile"]
+                name = p.get("Full Name", "AE")
+                with col:
+                    with st.container(border=True):
+                        st.markdown(f"### {name}")
+                        st.caption(f"{p.get('Designation', '')} · {p.get('Organisation', '')}")
+                        st.divider()
+                        for crit in chosen_criteria:
+                            render_criterion_cell(crit, m, total_tags)
+                        st.divider()
+                        if st.button(
+                            "🔎 Click to find out more",
+                            key=f"detail_{name}",
+                            use_container_width=True,
+                        ):
+                            show_ae_detail_dialog(m, total_tags, engagements_cache)
+
+            # Visual snapshot charts
+            st.divider()
+            st.subheader("Visual Snapshot")
+            ch1, ch2 = st.columns(2)
+
+            chart_df = pd.DataFrame({
+                "AE": [m["profile"].get("Full Name", "") for m in selected_matches],
+                "FY25 Eval (out of 5)": [safe_float(m["profile"].get("Ave AE effectiveness in FY25")) for m in selected_matches],
+                "FY25 Runs": [safe_int(m["profile"].get("No of runs in FY25")) for m in selected_matches],
+                "Sector Exp (yrs)": [safe_int(m["profile"].get("Years in Social Service Sector/Relevant Sector")) for m in selected_matches],
+                "Training Exp (yrs)": [safe_int(m["profile"].get("Training Experience")) for m in selected_matches],
+            }).set_index("AE")
+
+            with ch1:
+                st.caption("**FY25 Effectiveness Rating (out of 5.0)**")
+                st.bar_chart(chart_df[["FY25 Eval (out of 5)"]])
+                st.caption("**FY25 Course Runs Delivered**")
+                st.bar_chart(chart_df[["FY25 Runs"]])
+
+            with ch2:
+                st.caption("**Experience Comparison (Years)**")
+                st.bar_chart(chart_df[["Sector Exp (yrs)", "Training Exp (yrs)"]])
+
+            # Export & governance footer
+            st.divider()
+            exp_l, exp_r = st.columns([3, 1])
+            with exp_l:
+                st.caption(
+                    "ℹ️ **ACTA and ACLP carry equal WSQ standing.** "
+                    "This workspace provides objective decision support only — no candidate is ranked 'best'. "
+                    "Final engagement discretion remains with the officer."
+                )
+            with exp_r:
+                csv_bytes = build_export_df(selected_matches, chosen_criteria, total_tags).to_csv(index=False).encode("utf-8")
+                st.download_button(
+                    "⬇️ Export Brief (.csv)",
+                    data=csv_bytes,
+                    file_name="ae_comparison_brief.csv",
+                    mime="text/csv",
+                    use_container_width=True,
+                )
