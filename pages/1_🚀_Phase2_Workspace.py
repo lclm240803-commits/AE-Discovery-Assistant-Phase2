@@ -64,20 +64,25 @@ def safe_int(val, default=0) -> int:
 
 
 def get_engagements_for_ae(ae_name: str, engagements: list[dict]) -> list[dict]:
-    """Match engagement rows to an AE by Full Name (flexible column lookup)."""
+    """Match engagement rows across Fictional AE 1 / 2 / 3 columns."""
     target = ae_name.strip().lower()
     if not target or not engagements:
         return []
+    ae_cols = ("Fictional AE 1", "Fictional AE 2", "Fictional AE 3")
+    display_cols = [
+        "Engagement ID",
+        "Sub-Sector",
+        "Course Title",
+        "Course Run ID / Remarks",
+        "Mode of Delivery",
+        "Training Date",
+        "Course Start Date",
+        "Programme Manager",
+    ]
     matched = []
     for row in engagements:
-        for k, v in row.items():
-            if v is None:
-                continue
-            kl = k.lower()
-            if any(tok in kl for tok in ("full name", "ae name", "trainer", "educator", "preferred name", "name")):
-                if str(v).strip().lower() == target:
-                    matched.append(row)
-                    break
+        if any(str(row.get(c) or "").strip().lower() == target for c in ae_cols):
+            matched.append({c: row.get(c, "") for c in display_cols if c in row})
     return matched
 
 
