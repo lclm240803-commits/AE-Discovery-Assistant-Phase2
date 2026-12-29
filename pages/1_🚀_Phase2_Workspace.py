@@ -1,4 +1,5 @@
 import json
+import altair as alt
 import pandas as pd
 import streamlit as st
 from openai import OpenAI
@@ -641,28 +642,74 @@ if matches is not None:
                         ):
                             show_ae_detail_dialog(m, total_tags, engagements_cache)
 
-            # Visual snapshot charts
+            # Visual snapshot charts (Altair for clean axes & grouped bars)
             st.divider()
             st.subheader("Visual Snapshot")
-            ch1, ch2 = st.columns(2)
 
-            chart_df = pd.DataFrame({
-                "AE": [m["profile"].get("Full Name", "") for m in selected_matches],
-                "FY25 Eval (out of 5)": [safe_float(m["profile"].get("Ave AE effectiveness in FY25")) for m in selected_matches],
-                "FY25 Runs": [safe_int(m["profile"].get("No of runs in FY25")) for m in selected_matches],
-                "Sector Exp (yrs)": [safe_int(m["profile"].get("Years in Social Service Sector/Relevant Sector")) for m in selected_matches],
-                "Training Exp (yrs)": [safe_int(m["profile"].get("Training Experience")) for m in selected_matches],
-            }).set_index("AE")
+            chart_rows = []
+            for m in selected_matches:
+                p = m["profile"]
+                chart_rows.append({
+                    "AE": p.get("Full Name", ""),
+                    "FY25 Eval": safe_float(p.get("Ave AE effectiveness in FY25")),
+                    "FY25 Runs": safe_int(p.get("No of runs in FY25")),
+                    "Sector Exp (yrs)": safe_int(p.get("Years in Social Service Sector/Relevant Sector")),
+                    "Training Exp (yrs)": safe_int(p.get("Training Experience")),
+                })
+            df_chart = pd.DataFrame(chart_rows)
+
+            ch1, ch2, ch3 = st.columns(3)
 
             with ch1:
                 st.caption("**FY25 Effectiveness Rating (out of 5.0)**")
-                st.bar_chart(chart_df[["FY25 Eval (out of 5)"]])
-                st.caption("**FY25 Course Runs Delivered**")
-                st.bar_chart(chart_df[["FY25 Runs"]])
+                c_eval = (
+                    alt.Chart(df_chart)
+                    .mark_bar(color="#0b6bcb")
+                    .encode(
+                        x=alt.X("AE:N", title=None, axis=alt.Axis(labelAngle=-25)),
+                        y=alt.Y("FY25 Eval:Q", scale=alt.Scale(domain=[0, 5]), title="Rating"),
+                        tooltip=["AE", alt.Tooltip("FY25 Eval:Q", format=".1f")],
+                    )
+                    .properties(height=250)
+                )
+                st.altair_chart(c_eval, use_container_width=True)
 
             with ch2:
-                st.caption("**Experience Comparison (Years)**")
-                st.bar_chart(chart_df[["Sector Exp (yrs)", "Training Exp (yrs)"]])
+                st.caption("**FY25 Course Runs Delivered**")
+                max_runs = max(int(df_chart["FY25 Runs"].max()), 5)
+                c_runs = (
+                    alt.Chart(df_chart)
+                    .mark_bar(color="#1f9d8b")
+                    .encode(
+                        x=alt.X("AE:N", title=None, axis=alt.Axis(labelAngle=-25)),
+                        y=alt.Y("FY25 Runs:Q", scale=alt.Scale(domain=[0, max_runs + 5]), title="Runs"),
+                        tooltip=["AE", "FY25 Runs"],
+                    )
+                    .properties(height=250)
+                )
+                st.altair_chart(c_runs, use_container_width=True)
+
+            with ch3:
+                st.caption("**Experience Comparison (Side-by-Side Years)**")
+                df_exp_long = df_chart.melt(
+                    id_vars="AE",
+                    value_vars=["Sector Exp (yrs)", "Training Exp (yrs)"],
+                    var_name="Type",
+                    value_name="Years",
+                )
+                c_exp = (
+                    alt.Chart(df_exp_long)
+                    .mark_bar()
+                    .encode(
+                        x=alt.X("AE:N", title=None, axis=alt.Axis(labelAngle=-25)),
+                        xOffset="Type:N",
+                        y=alt.Y("Years:Q", title="Years"),
+                        color=alt.Color("Type:N", legend=alt.Legend(orient="bottom", title=None)),
+                        tooltip=["AE", "Type", "Years"],
+                    )
+                    .properties(height=250)
+                )
+                st.altair_chart(c_exp, use_container_width=True)
 
             # Export & governance footer
             st.divider()
