@@ -9,3 +9,5 @@ langchain-openai
 langchain-experimental 
 openpyxl
 supabase
+pypdf
+python-docx
